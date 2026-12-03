@@ -1,0 +1,2 @@
+-- No database schema is defined at the architecture-foundation stage.
+-- Add reviewed schema changes through future migrations before creating tables.
