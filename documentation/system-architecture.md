@@ -1,52 +1,90 @@
 # System architecture
 
-## Scope and application layers
+## Stack
 
-The application is a native PHP application served by Apache in XAMPP. Shared configuration and helpers live in `config/` and `includes/`; portal routes are separated under `modules/`; static presentation assets live in `assets/`; MySQL schema work is reserved for `database/`.
+Native PHP 8 (no framework), MySQL / MariaDB through PDO with prepared statements, plain HTML, CSS and JavaScript, served by Apache in XAMPP.
+There is no build step and no external dependency. Charts are inline SVG generated on the server.
 
-The root `index.php` is a portal selector. It does not authenticate users or complete orders. Portal routes currently display explicit scaffold notices.
+## Layers
 
-## Portal boundaries
+Every request goes through the same layers:
 
-| Portal | Route root | Intended users | Planned boundary |
-|---|---|---|---|
-| B2C | `modules/b2c/` | Retail customers | Retail catalog, cart, checkout, customer orders, and profile |
-| B2B | `modules/b2b/` | Approved business partners and branches | Business pricing, ordering, payment management, delivery documents, and business profile |
-| Admin | `modules/admin/` | Internal staff | Operational management, approvals, reporting, and administration |
+| Layer | Where | Responsibility |
+|---|---|---|
+| Presentation | `index.php`, `modules/*/*.php`, `includes/ui.php`, `includes/layout.php`, `includes/charts.php`, `assets/` | Read the request, check the role, call services, render HTML |
+| Business rules (services) | `includes/services/*.php` | Orders, payments, gateway, inventory, catalog, cart, partners, accounts, admin, reporting, storage |
+| Access control | `includes/auth.php`, `includes/permissions.php`, `includes/audit.php` | Sign-in, permissions with separation-of-duty rules, append-only audit trail |
+| Data access | `config/database.php` | One PDO connection, query helpers (`q`, `one`, `scalar`, `exec_sql`), transactions (`tx`) |
+| Database | MySQL `metro_kitchen_db` | 42 tables, the `order_totals` view, integrity triggers |
 
-B2C and B2B must use separate workflows, prices, and authorization checks. Do not infer business-partner access from a retail customer identity. Admin routes must be protected by authentication and permission checks before any operational data or actions are added. Those controls are not active yet.
+Pages never contain SQL; they call service functions. `includes/bootstrap.php` loads everything and starts the session.
 
-## Initial RBAC policy
+## Request flow for an action
 
-`includes/permissions.php` contains a provisional capability map and helper functions. Unknown roles, missing users, and unknown permission keys are denied. The `super_admin` role has the wildcard capability; the other roles have separate least-privilege capability lists:
+1. The page calls `require_role(...)` and `require_permission(...)`. A refusal is audited and sends the user to `unauthorized.php`.
+2. `handle_post()` checks the CSRF token and runs the action inside a database transaction.
+3. The service validates the input and enforces the business rule. A broken rule throws `AppError` with a message for the user; the transaction is rolled back and the form is shown again with the values kept.
+4. On success the page redirects (Post/Redirect/Get) and shows a flash message.
+5. Security events (denied access, blocked permission grants, failed logins) are written to the audit trail even when the transaction rolls back.
 
-- `admin`: general operations, products, inventory, delivery, documents, user viewing, analytics, and reports.
-- `finance_department`: order viewing, payments, documents, analytics, and reports.
-- `marketing_admin`: products and analytics.
-- `commissary_staff`: inventory, delivery, and document viewing.
+## Portals
 
-The exact business permission matrix requires stakeholder approval. `includes/auth.php` reads an authenticated identity from a server-side session slot, but no code creates or verifies a login session. Never populate that slot from request data. The Admin portal is therefore not a secured or usable administration system yet.
+| Portal | Folder | Users |
+|---|---|---|
+| Public | root `*.php`, `pages/` | Visitors: landing, product browsing, sign-in, registration |
+| B2C (Top Tokyo Grocers) | `modules/b2c/` | Retail customers |
+| B2B | `modules/b2b/` | Approved business partners (pending partners see only their application status) |
+| Super Admin | `modules/admin/` | Account and access governance |
+| Purchasing | `modules/purchasing/` | Order fulfillment, cancellations, inventory, catalog prices |
+| Finance | `modules/finance/` | Payment verification, receipts, receivables, reports |
+| Marketing | `modules/marketing/` | Read-only aggregated analytics |
+
+The B2C and B2B pages share code in `includes/shop.php`, but every query is scoped to the signed-in customer and to their own channel's catalog,
+so a retail customer never sees wholesale prices and nobody can open another customer's order.
+
+## Roles and separation of duties
+
+Permissions live in the database (`permissions`, `role_permissions`, `user_permissions`). The effective permissions of a user are the role grants,
+plus user "allow" overrides, minus user "deny" overrides, minus anything forbidden by `SEPARATION_RULES` in `includes/permissions.php`:
+
+- Super Admin cannot process orders, cancellations, inventory, catalog or payments.
+- Purchasing cannot verify or void payments, or manage admins, roles or settings.
+- Finance cannot process orders, cancellations, inventory or catalog, or manage admins, roles or settings.
+- Marketing cannot do anything that writes, and cannot view users.
+- B2C customers cannot use the B2B catalog and vice versa.
+
+## Order and payment flow
+
+`pending → confirmed → preparing → dispatched → delivered → completed`, plus `failed_delivery` (then retry) and `cancelled`.
+
+- Placing an order deducts finished-product stock and records a stock movement.
+- Prepaid orders (GCash, Maya, bank transfer) cannot be dispatched until Finance verifies the payment.
+- Cash on delivery and pay-after-delivery payments are verified by Finance after delivery.
+- An order completes when it is delivered and its payment is verified.
+- Customers may request a cancellation until dispatch. Purchasing approves or declines. Approval restores stock and voids the payment, or creates a refund for Finance if it was already verified.
+- Finance can void a verified payment only with a reason of at least 10 characters. The receipt is voided and a new payment record is opened for the balance.
+
+## Simulated payment gateway
+
+GCash, Maya and bank transfer payments open a `gateway_transactions` row. A provider reports results by POSTing JSON to `api/gateway-webhook.php?provider=gcash|maya|instapay`
+with header `X-Signature` = HMAC-SHA256 of the body using `GATEWAY_WEBHOOK_SECRET`. Each event is stored once in `gateway_events` (duplicates are ignored).
+A confirmation marks the transaction as confirmed by the provider, but **never verifies the payment**: Finance still does. For demos, Finance can press
+"Simulate provider confirmation" on a pending payment, which runs the same code path.
+
+## Security
+
+- Passwords are bcrypt hashes (`password_hash` / `password_verify`).
+- Sessions use `start_secure_session()` (HttpOnly, SameSite=Lax, strict mode) and the session id is regenerated at sign-in.
+- Every form has a CSRF token. Output is escaped with `e()`.
+- Uploads are checked by content type and size (5 MB) and stored in `storage/`, which Apache never serves; they are streamed only after a permission check.
+- `.htaccess` blocks `config/`, `database/`, `includes/`, `storage/`, `tools/` and `.sql` / `.log` files.
+- `audit_logs` is append-only: database triggers reject any UPDATE or DELETE.
 
 ## Inventory separation
 
-Keep raw materials and finished products as separate domain concepts when database design begins:
+Finished products (`finished_product_inventory`) and raw materials (`raw_material_inventory`) are separate ledgers, and triggers stop an item from being stored in the wrong one.
+Only finished products have catalog offers and can be ordered. `stock_movements` records every change.
 
-- **Raw materials:** ingredients, components, purchasing, and warehouse stock.
-- **Finished products:** customer-facing catalog items, separate B2C/B2B availability or pricing, and sellable-product data.
+## Images
 
-Do not treat ingredients/components as sellable finished products or combine their stock and pricing rules.
-
-## Security and integration rules
-
-- Use the centralized PDO factory in `config/database.php`; use parameterized prepared statements for queries.
-- Keep credentials in the Apache/PHP environment, not source files.
-- Escape HTML output with `e()` and validate values at the boundary where they enter a workflow.
-- Start sessions through `start_secure_session()`. Authentication and authorization must be enforced server-side for every protected route and action.
-- Treat the role map as provisional until approved. B2C, B2B, and Admin permission namespaces must remain distinct.
-- Do not add portal features, payment processing, or persistence until their business rules are approved.
-
-## Image inventory
-
-The retained source folder `pictures and logo/` remains unchanged. The MKI logo (`mkilogo.jpg`), Top Tokyo Grocers logo (`toptokyologo.png`), and the Bulldog, Kewpie, Kikkoman, Mizkan, Mt. Fuji, and Suntory marks are copied to `assets/images/logos/`. The `hero-banner.jpg` storefront photograph is copied to `assets/images/banners/`. No product photographs were present, so `assets/images/products/` is intentionally empty.
-
-The retained `toptokyologo.png` contains AVIF data and `hero-banner.jpg` contains WebP data despite their extensions. The integrated browser successfully rendered both copied images without renaming them.
+`pictures and logo/` keeps the original files. Logos are in `assets/images/logos/`, banners in `assets/images/banners/`, product photos in `assets/images/products/`.

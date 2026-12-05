@@ -2,74 +2,268 @@
 
 require_once dirname(__DIR__) . '/config/config.php';
 
+/** Escape for HTML output. */
 function e($value): string
 {
-    return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
-function app_url(string $path = ''): string
+/** URL inside the app. Path segments are encoded, so folders with spaces work. */
+function app_url(string $path = '', array $query = []): string
 {
     $path = ltrim($path, '/');
-
-    if ($path === '') {
-        return APP_BASE_URL . '/';
-    }
-
-    return APP_BASE_URL . '/' . $path;
+    $base = implode('/', array_map('rawurlencode', explode('/', APP_BASE_URL)));
+    $url = $base . '/' . implode('/', array_map('rawurlencode', $path === '' ? [] : explode('/', $path)));
+    $query = array_filter($query, fn ($v) => $v !== null && $v !== '');
+    return $query ? $url . '?' . http_build_query($query) : $url;
 }
 
-function redirect_to(string $path, int $statusCode = 302): void
+function asset(string $path): string
 {
-    if (headers_sent($file, $line)) {
-        throw new RuntimeException(sprintf('Cannot redirect after output began in %s:%d.', $file, $line));
-    }
+    $file = APP_ROOT . '/assets/' . ltrim($path, '/');
+    $v = is_file($file) ? filemtime($file) : 0;
+    return app_url('assets/' . ltrim($path, '/')) . '?v=' . $v;
+}
 
-    header('Location: ' . app_url($path), true, $statusCode);
+/** Product image: demo data stores "/products/x.png"; files live in assets/images/products. */
+function product_image(?string $url): ?string
+{
+    if (!$url) {
+        return null;
+    }
+    return app_url('assets/images/products/' . basename($url));
+}
+
+function redirect_to(string $path, array $query = []): void
+{
+    header('Location: ' . (preg_match('#^https?://#', $path) ? $path : app_url($path, $query)), true, 303);
     exit;
 }
 
-function render_module_placeholder(string $portal, string $section): void
+/** Redirect back to the current page (after a POST). */
+function redirect_self(?array $query = null): void
 {
-    $portal = strtoupper($portal);
-    $pageTitle = $section . ' | ' . $portal . ' Portal';
-    $stylesheet = strtolower($portal);
-
-    require APP_ROOT . '/includes/header.php';
-    render_placeholder_content($portal, $section);
-    require APP_ROOT . '/includes/footer.php';
+    $uri = strtok($_SERVER['REQUEST_URI'] ?? '/', '?');
+    $q = $query ?? $_GET;
+    header('Location: ' . $uri . ($q ? '?' . http_build_query($q) : ''), true, 303);
+    exit;
 }
 
-function render_placeholder_content(string $portal, string $section): void
+// ---------------------------------------------------------------------
+// Request input
+// ---------------------------------------------------------------------
+function is_post(): bool
 {
-    ?>
-    <main class="placeholder-page">
-        <p class="eyebrow"><?= e($portal) ?> PORTAL</p>
-        <h1><?= e($section) ?></h1>
-        <p class="placeholder-notice">
-            This page is part of the project scaffold. Its workflow and functionality have not been implemented.
-        </p>
-        <?php if ($portal === 'ADMIN'): ?>
-            <p class="placeholder-notice">
-                Administrator authentication and permission checks are not active yet.
-            </p>
-        <?php endif; ?>
-        <a class="text-link" href="<?= e(app_url('')) ?>">Return to portal selection</a>
-    </main>
-    <?php
+    return ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST';
 }
 
-function render_information_placeholder(string $title): void
+function input(string $key, $default = '')
 {
-    $pageTitle = $title . ' | ' . APP_NAME;
+    $v = $_POST[$key] ?? $_GET[$key] ?? $default;
+    return is_string($v) ? trim($v) : $v;
+}
 
-    require APP_ROOT . '/includes/header.php';
-    ?>
-    <main class="placeholder-page">
-        <p class="eyebrow">COMPANY INFORMATION</p>
-        <h1><?= e($title) ?></h1>
-        <p class="placeholder-notice">This page has not been drafted yet.</p>
-        <a class="text-link" href="<?= e(app_url('')) ?>">Return to portal selection</a>
-    </main>
-    <?php
-    require APP_ROOT . '/includes/footer.php';
+function input_int(string $key, int $default = 0): int
+{
+    $v = input($key, '');
+    return is_numeric($v) ? (int) $v : $default;
+}
+
+function input_float(string $key, ?float $default = null): ?float
+{
+    $v = str_replace(',', '', (string) input($key, ''));
+    return is_numeric($v) ? (float) $v : $default;
+}
+
+/** Thrown for user-facing validation / business-rule errors. */
+class AppError extends RuntimeException
+{
+}
+
+function fail(string $message): void
+{
+    throw new AppError($message);
+}
+
+function require_text(string $key, int $min, string $label, int $max = 2000): string
+{
+    $v = (string) input($key, '');
+    if (mb_strlen($v) < $min) {
+        fail($min <= 1 ? "Enter {$label}." : "{$label} must be at least {$min} characters.");
+    }
+    if (mb_strlen($v) > $max) {
+        fail("{$label} is too long.");
+    }
+    return $v;
+}
+
+function require_email(string $key = 'email'): string
+{
+    $v = strtolower((string) input($key, ''));
+    if (!filter_var($v, FILTER_VALIDATE_EMAIL)) {
+        fail('Enter a valid email address.');
+    }
+    return $v;
+}
+
+// ---------------------------------------------------------------------
+// Flash messages and CSRF
+// ---------------------------------------------------------------------
+function flash(string $message, string $tone = 'ok'): void
+{
+    start_secure_session();
+    $_SESSION['flash'][] = ['message' => $message, 'tone' => $tone];
+}
+
+function take_flashes(): array
+{
+    start_secure_session();
+    $f = $_SESSION['flash'] ?? [];
+    unset($_SESSION['flash']);
+    return $f;
+}
+
+function csrf_token(): string
+{
+    start_secure_session();
+    if (empty($_SESSION['csrf'])) {
+        $_SESSION['csrf'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf'];
+}
+
+function csrf_field(): string
+{
+    return '<input type="hidden" name="_csrf" value="' . e(csrf_token()) . '">';
+}
+
+function verify_csrf(): void
+{
+    $sent = (string) ($_POST['_csrf'] ?? '');
+    if (!hash_equals(csrf_token(), $sent)) {
+        http_response_code(400);
+        fail('Your session expired. Please try again.');
+    }
+}
+
+/**
+ * Standard POST handling for a page: checks CSRF, runs the action, shows a flash message and redirects
+ * (Post/Redirect/Get). Validation errors are shown on the same page with the form values kept.
+ */
+function handle_post(callable $action): void
+{
+    if (!is_post()) {
+        return;
+    }
+    try {
+        verify_csrf();
+        $result = tx($action);
+        if (is_string($result) && $result !== '') {
+            flash($result);
+        }
+        if (is_array($result) && isset($result['redirect'])) {
+            if (!empty($result['message'])) {
+                flash($result['message']);
+            }
+            redirect_to($result['redirect'], $result['query'] ?? []);
+        }
+        redirect_self();
+    } catch (AppError $e) {
+        $GLOBALS['form_error'] = $e->getMessage();
+    }
+}
+
+function form_error(): ?string
+{
+    return $GLOBALS['form_error'] ?? null;
+}
+
+/** Previous value of a field after a failed POST. */
+function old(string $key, $default = '')
+{
+    return is_post() ? ($_POST[$key] ?? $default) : $default;
+}
+
+// ---------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------
+function money($n): string
+{
+    return '₱' . number_format((float) ($n ?? 0), 2);
+}
+
+function money0($n): string
+{
+    return '₱' . number_format((float) ($n ?? 0), 0);
+}
+
+function money_short($n): string
+{
+    $n = (float) $n;
+    if (abs($n) >= 1e6) {
+        return '₱' . number_format($n / 1e6, 1) . 'M';
+    }
+    if (abs($n) >= 1e3) {
+        return '₱' . number_format($n / 1e3, 0) . 'k';
+    }
+    return '₱' . number_format($n, 0);
+}
+
+function num($n, int $decimals = 0): string
+{
+    $n = (float) ($n ?? 0);
+    $s = number_format($n, $decimals);
+    if ($decimals > 0 && strpos($s, '.') !== false) {
+        $s = rtrim(rtrim($s, '0'), '.');
+    }
+    return $s;
+}
+
+/** Quantity: whole numbers without decimals, fractions with up to 3. */
+function qty($n): string
+{
+    return num($n, 3);
+}
+
+function fmt_date(?string $s): string
+{
+    return $s ? date('M d, Y', strtotime($s)) : '—';
+}
+
+function fmt_datetime(?string $s): string
+{
+    return $s ? date('M d, Y h:i A', strtotime($s)) : '—';
+}
+
+function fmt_short(?string $s): string
+{
+    return $s ? date('M d, H:i', strtotime($s)) : '—';
+}
+
+function pct_change($current, $previous): float
+{
+    $previous = (float) $previous;
+    return $previous ? (((float) $current - $previous) / $previous) * 100 : 0.0;
+}
+
+function label_for(string $code): string
+{
+    return ucfirst(str_replace('_', ' ', strtolower($code)));
+}
+
+function initials(string $s): string
+{
+    $words = preg_split('/\s+/', trim($s)) ?: [];
+    $out = '';
+    foreach (array_slice($words, 0, 2) as $w) {
+        $out .= mb_strtoupper(mb_substr($w, 0, 1));
+    }
+    return $out;
+}
+
+/** Current page path relative to the app root, e.g. "modules/b2c/orders.php". */
+function current_path(): string
+{
+    $script = $_SERVER['SCRIPT_NAME'] ?? '';
+    return ltrim(substr($script, strlen(APP_BASE_URL)), '/');
 }

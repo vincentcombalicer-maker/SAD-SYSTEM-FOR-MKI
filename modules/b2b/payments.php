@@ -1,6 +1,4 @@
 <?php
+require dirname(__DIR__, 2) . '/includes/bootstrap.php';
 
-require_once __DIR__ . '/../../config/config.php';
-require_once __DIR__ . '/../../includes/functions.php';
-
-render_module_placeholder('B2B', 'Business Payments');
+shop_payments_page('B2B');

@@ -1,31 +1,47 @@
 # Database documentation
 
-## Current status
+## Files
 
-No database tables, migrations, seeds, or production schema have been designed. `database/metro_kitchen_db.sql` is intentionally comment-only. Do not import it expecting a working application database.
+| File | Purpose |
+|---|---|
+| `database/metro_kitchen_db.sql` | Schema: 42 tables in 7 modules plus the `order_totals` view (InnoDB, utf8mb4) |
+| `database/demo_data.sql` | Demo data: accounts, catalog, about 1,480 orders with payments, receipts, stock movements and audit entries |
+| `database/triggers.sql` | Append-only audit log, and inventory ledger checks |
+| `tools/convert_demo_data.php` | Regenerates `demo_data.sql` from the original PostgreSQL snapshot (command line only) |
 
-The application exposes one lazy PDO connection factory, `get_pdo_connection()`. It uses MySQL with `utf8mb4`, exception error reporting, associative result fetching, and native prepared statements. The connection is not opened until a caller requests it.
+## Automatic setup
 
-## Environment configuration
+On the first page load, `config/database.php` connects to MySQL. If the `metro_kitchen_db` database or its tables are missing it:
 
-Provide database settings to Apache/PHP through environment variables:
+1. creates the database,
+2. runs `metro_kitchen_db.sql`, then `demo_data.sql`,
+3. moves every demo date forward by the days since the snapshot (so dashboards show recent activity),
+4. runs `triggers.sql`.
 
-| Variable | Required | Default |
-|---|---:|---|
-| `DB_USER` | Yes | None |
-| `DB_PASS` | No | Empty string |
-| `DB_HOST` | No | `127.0.0.1` |
-| `DB_NAME` | No | `metro_kitchen_db` |
+If anything fails, the half-built database is dropped and a page explains what to do. To start over, drop the database in phpMyAdmin and reload.
+Connection settings default to XAMPP (`127.0.0.1:3306`, user `root`, no password) and can be changed with environment variables or `config/local.php`.
+The connection uses the Philippine time zone (+08:00).
 
-Use an appropriately restricted MySQL account. Never place passwords in PHP source or commit local credential files. `APP_BASE_URL` optionally overrides the default local URL path.
+## Modules (from the Commerce Modular ERDs)
 
-## Schema design constraints for the next phase
+| Module | Tables |
+|---|---|
+| Access | `roles`, `permissions`, `role_permissions`, `users`, `user_permissions`, `customer_profiles`, `customer_addresses` |
+| Business | `business_profiles`, `business_applications`, `business_documents`, `business_payment_terms` |
+| Catalog | `item_categories`, `units_of_measure`, `items`, `item_variants`, `variant_attributes`, `variant_attribute_values`, `item_variant_attribute_values`, `item_selling_units`, `catalog_offers` |
+| Inventory | `finished_product_inventory`, `raw_material_inventory`, `stock_movements` |
+| Orders | `carts`, `cart_items`, `sales_orders`, `sales_order_items`, `order_status_history`, `order_fulfillments`, `fulfillment_attempts`, `cancellation_requests` |
+| Finance | `payment_methods`, `payments`, `payment_status_history`, `receipts`, `invoices`, `refunds`, `gateway_transactions`, `gateway_events` |
+| Governance | `audit_logs`, `system_settings`, `notifications` |
 
-- Do not mix B2C retail and B2B business-partner identities, order workflows, or pricing rules.
-- Model raw materials and finished products as separate concepts with separately governed stock and purchasing/catalog behavior.
-- Establish approved entities, relationships, constraints, indexes, retention, and audit requirements before writing migrations or seeds.
-- Use versioned migrations for schema changes and explicit seed data for development-only fixtures.
-- Parameterize values with PDO prepared statements; validate and authorize all writes in application code.
-- Decide transaction boundaries for multi-record order, inventory, and payment operations before implementation.
+## Rules kept in the database
 
-No entities or columns are specified here because the project is currently at the architecture-foundation stage.
+- CHECK constraints for statuses, channels, movement types and non-negative amounts.
+- Unique order, payment and receipt numbers; one cart per user; one offer per selling unit and channel.
+- `order_totals` computes subtotal, VAT and total: B2C prices include VAT, B2B adds VAT on top, plus the delivery fee.
+- Order lines keep snapshots of the SKU, name, unit and price, so later price changes never alter past orders.
+- Triggers keep `audit_logs` append-only and keep raw materials and finished products in their own ledgers.
+
+## Compatibility
+
+Written for MariaDB 10.4+ (XAMPP) and MySQL 8. It avoids `RETURNING` and `LATERAL` joins, which older MariaDB versions do not support.
