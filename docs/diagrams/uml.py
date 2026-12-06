@@ -51,7 +51,7 @@ def use_case() -> None:
         "cancel": "Cancel order with reason\n(restore stock)",
         "revcan": "Review cancellation request",
         "inv": "Manage inventory\n(adjust stock, expiry dates)",
-        "prices": "Manage catalog prices",
+        "prices": "Create products, edit\nproduct records and prices",
         "verify": "Verify or reject payment",
         "void": "Void payment with reason",
         "refund": "Complete refund",
@@ -88,7 +88,9 @@ def use_case() -> None:
             if rev:
                 L.append(f'  uc_{b} -> uc_{a} [style=dashed, dir=back, arrowtail=vee, label="{lab}", fontsize=9, fontname="{FONT}"];')
             else:
-                L.append(f'  uc_{a} -> uc_{b} [style=dashed, arrowhead=vee, label="{lab}", fontsize=9, fontname="{FONT}"];')
+                # rev None: keep both use cases in the same column
+                extra = ", constraint=false" if rev is None else ""
+                L.append(f'  uc_{a} -> uc_{b} [style=dashed, arrowhead=vee, label="{lab}", fontsize=9, fontname="{FONT}"{extra}];')
         L.append("}")
         (SRC / f"{fname}.dot").write_text("\n".join(L) + "\n", encoding="utf-8")
 
@@ -104,7 +106,7 @@ def use_case() -> None:
     t = p.read_text()
     t = t.replace('  }\n', f'    uc_credit [shape=ellipse, style=filled, fillcolor="#FFF7F5", color="#7A1F1F", label="{uc["credit"]}"];\n    uc_pay [shape=ellipse, style=filled, fillcolor="#FFF7F5", color="#7A1F1F", label="{uc["pay"]}"];\n  }}\n', 1)
     p.write_text(t)
-    diagram("08-use-case-staff", "MKI Platform: staff use cases", right, links_right, [("revcan", "cancel", "«include»", False)])
+    diagram("08-use-case-staff", "MKI Platform: staff use cases", right, links_right, [("revcan", "cancel", "«include»", None)])
 
 
 def state_header(name: str) -> list[str]:
@@ -358,8 +360,8 @@ def architecture() -> None:
     L.append("  { rank=same; pres; webhook; }")
     L.append("  }")
     L.append(box("db", "MySQL / MariaDB: metro_kitchen_db", [
-        "42 tables in 7 modules: Access, Business, Catalog,", "Inventory, Orders, Finance, Governance",
-        "order_totals view; triggers keep audit_logs append-only", "and inventory ledgers separate"], "#E9F6F6", "#1F5E5E"))
+        "41 tables in 7 modules: Access, Business, Catalog,", "Inventory, Orders, Finance, Governance",
+        "order_totals view; triggers keep audit_logs append-only", "and the inventory ledger to finished products"], "#E9F6F6", "#1F5E5E"))
     L.append(box("storage", "storage/ (file system)", ["business documents and payment proofs,", "streamed only after a permission check"], "#F2F2F2", "#555555"))
     L += [
         '  browser -> apache [label="HTTP requests (forms, pages)", dir=both];',
